@@ -534,6 +534,67 @@ h1,h2,h3,.tab-name,.btn,.title-label,.modal label,.color-field legend { font-wei
       }
       return result;
     }
+    const cp1256Bytes = (() => {
+      const decoder = new TextDecoder('windows-1256'), bytes = new Map();
+      for (let byte = 0; byte < 256; byte++) {
+        const character = decoder.decode(Uint8Array.of(byte));
+        if (character !== '\uFFFD' && Array.from(character).length === 1) bytes.set(character, byte);
+      }
+      return bytes;
+    })();
+    function repairText(value) {
+      const markers = /(?:ظ…|ظƒ|طھ|ط¨|ط©|ط§|ط±|ظˆ|ظ„|ظ†)/g;
+      let repairedValue = '', segment = '';
+      const repairSegment = text => {
+        if ((text.match(markers) || []).length < 2) return text;
+        const bytes = [];
+        for (const character of text) {
+          const byte = cp1256Bytes.get(character);
+          if (byte === undefined) return text;
+          bytes.push(byte);
+        }
+        try {
+          const repaired = new TextDecoder('utf-8', {fatal: true}).decode(Uint8Array.from(bytes));
+          return repaired !== text && /[\u0600-\u06FF]/.test(repaired) ? repaired : text;
+        } catch (error) { return text; }
+      };
+      for (const character of value) {
+        if (cp1256Bytes.has(character)) segment += character;
+        else { repairedValue += repairSegment(segment) + character; segment = ''; }
+      }
+      repairedValue += repairSegment(segment);
+      return repairedValue;
+    }
+    function repairLibraryText(value) {
+      let changed = false;
+      const repairedTabNames = new Set();
+      for (const tab of value.tabs) {
+        const name = repairText(tab.name);
+        if (name !== tab.name) { tab.name = name; repairedTabNames.add(tab.id); changed = true; }
+        for (const reply of tab.scripts) {
+          const title = repairText(reply.title), code = repairText(reply.code);
+          if (title !== reply.title) { reply.title = title; changed = true; }
+          if (code !== reply.code) { reply.code = code; changed = true; }
+        }
+      }
+      if (value.importUndo?.before && repairLibraryText(value.importUndo.before)) changed = true;
+      const merged = [];
+      for (const tab of value.tabs) {
+        const target = merged.find(item => item.name === tab.name && (repairedTabNames.has(item.id) || repairedTabNames.has(tab.id)));
+        if (!target) { merged.push(tab); continue; }
+        changed = true;
+        if (value.activeTabId === tab.id) value.activeTabId = target.id;
+        for (const reply of tab.scripts) {
+          const duplicate = target.scripts.find(item => item.title === reply.title && item.code === reply.code);
+          if (duplicate) {
+            if (value.activeScriptId === reply.id) value.activeScriptId = duplicate.id;
+          } else target.scripts.push(reply);
+        }
+        if (!target.color && tab.color) target.color = tab.color;
+      }
+      value.tabs = merged;
+      return changed;
+    }
     function notice(message, recovery, reload) {
       $('storage-notice').hidden = false; $('storage-message').textContent = message;
       $('recovery-btn').hidden = !recovery; $('reload-btn').hidden = !reload;
@@ -543,6 +604,19 @@ h1,h2,h3,.tab-name,.btn,.title-label,.modal label,.color-field legend { font-wei
       if (lastStored !== null) {
         try { data = validate(JSON.parse(lastStored)); }
         catch (error) { damagedRaw = lastStored; readBlocked = true; data = fresh(); notice('تعذر قراءة المكتبة القديمة. لم نمسحها. نزّل البيانات الأصلية للاحتفاظ بها؛ التعديلات الجديدة مؤقتة وتحتاج نسخة احتياطية.', true, false); }
+        if (!readBlocked && repairLibraryText(data)) {
+          const originalRaw = lastStored;
+          try {
+            const backupKey = KEY + '_before_encoding_repair';
+            const repairedRaw = JSON.stringify(data);
+            if (localStorage.getItem(backupKey) === null) localStorage.setItem(backupKey, originalRaw);
+            localStorage.setItem(KEY, repairedRaw);
+            lastStored = repairedRaw;
+          } catch (error) {
+            data = validate(JSON.parse(originalRaw));
+            notice('اكتشفنا نصوصًا مشوّهة، لكن تعذر حفظ الإصلاح. لم تُحذف مكتبتك؛ نزّل نسخة احتياطية ثم أعد المحاولة.', false, false);
+          }
+        }
       } else data = fresh();
     } catch (error) { data = fresh(); notice('المتصفح لا يسمح بالحفظ المحلي. يمكنك العمل الآن، وتنزيل نسخة احتياطية قبل الإغلاق.', false, false); }
 
